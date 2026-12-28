@@ -1,6 +1,7 @@
 name: Crea APK Cuffie
 on:
   push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: write
@@ -19,7 +20,7 @@ jobs:
             <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
             <uses-feature android:name="android.software.leanback" android:required="false"/>
             <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
-            <application android:label="Cuffie" android:icon="@drawable/banner" android:banner="@drawable/banner"
+            <application android:label="Cuffie" android:icon="@drawable/icona" android:banner="@drawable/banner"
                 android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true"
                   android:configChanges="keyboard|keyboardHidden|navigation">
@@ -41,12 +42,15 @@ jobs:
           import android.bluetooth.BluetoothDevice;
           import android.bluetooth.BluetoothProfile;
           import android.content.SharedPreferences;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.Bundle;
           import android.os.Handler;
+          import android.text.TextUtils;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
-          import android.widget.Button;
+          import android.widget.ImageView;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
@@ -57,39 +61,49 @@ jobs:
           import java.util.List;
           import java.util.Set;
 
-          /** Elenco delle cuffie abbinate: le preferite (stella) vengono collegate da sole all'avvio. */
+          /** Elenco delle cuffie abbinate: le preferite (stella) vengono collegate da sole all'avvio.
+           *  Arancione = collegamento in corso, verde = cuffie collegate. */
           public class MainActivity extends Activity {
               static final int CONTROLLI = 16; // 16 x 500 ms = 8 secondi per tentativo
+              static final int LARGHEZZA_BARRA = 210;
+
+              static final int SFONDO = 0xFF0F1117, SCHEDA = 0xFF1E222D, CHIARO = 0xFFF4F1EA, SCURO = 0xFF14171F;
+              static final int GRIGIO = 0xFF9AA1B2, GRIGIO_SCURO = 0xFF4A5060, SPENTO = 0xFF596072, BINARIO = 0xFF262B38;
+              static final int ARANCIO = 0xFFFFB454, ARANCIO_SCURO = 0xFFB86E00, VERDE = 0xFF5FD38D;
 
               private final Handler handler = new Handler();
-              private LinearLayout box;
-              private TextView stato;
+              private LinearLayout elenco, barra;
+              private View avanzamento;
+              private ImageView logo;
+              private TextView titolo, sotto;
               private BluetoothAdapter adapter;
               private BluetoothProfile a2dp;
-              private boolean attiva;
+              private boolean attiva, inChiusura;
+              private BluetoothDevice inCorso;
 
               private List<BluetoothDevice> cuffie = new ArrayList<BluetoothDevice>();
-              private final List<Button> nomi = new ArrayList<Button>();
-              private final List<Button> stelle = new ArrayList<Button>();
+              private final List<Riga> righe = new ArrayList<Riga>();
+
+              /** Una riga dell'elenco: scheda con nome e stato, più la stella. */
+              static class Riga {
+                  BluetoothDevice cuffia;
+                  LinearLayout scheda;
+                  View punto;
+                  TextView nome, stato, aiuto, stella;
+              }
 
               private List<BluetoothDevice> coda = new ArrayList<BluetoothDevice>();
               private int passo, controlli;
 
               private final Runnable chiudi = new Runnable() {
-                  @Override public void run() { finish(); }
+                  @Override public void run() { inChiusura = false; finish(); }
               };
 
               // ---------------------------------------------------------------- ciclo di vita
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
-                  box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setGravity(Gravity.CENTER_HORIZONTAL);
-                  box.setPadding(80, 60, 80, 60);
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.addView(box);
-                  setContentView(scroll);
+                  costruisci();
                   adapter = BluetoothAdapter.getDefaultAdapter();
               }
 
@@ -101,34 +115,43 @@ jobs:
 
               @Override protected void onPause() {
                   attiva = false;
+                  inChiusura = false;
+                  inCorso = null;
                   handler.removeCallbacksAndMessages(null);
                   chiudiProfilo();
                   super.onPause();
               }
 
-              /** Un tasto qualsiasi annulla la chiusura automatica. */
+              /** Durante il conto alla rovescia il primo tasto annulla solo la chiusura, senza fare altro. */
               @Override public boolean dispatchKeyEvent(KeyEvent e) {
-                  if (e.getAction() == KeyEvent.ACTION_DOWN) handler.removeCallbacks(chiudi);
+                  if (inChiusura && e.getAction() == KeyEvent.ACTION_DOWN && e.getKeyCode() != KeyEvent.KEYCODE_BACK) {
+                      inChiusura = false;
+                      handler.removeCallbacks(chiudi);
+                      sotto.setText("Premi OK sul nome per scollegare.");
+                      return true;
+                  }
                   return super.dispatchKeyEvent(e);
               }
 
               // ---------------------------------------------------------------- avvio
 
               private void avvia() {
-                  handler.removeCallbacksAndMessages(null);
+                  ferma();
                   chiudiProfilo();
-                  coda.clear();
                   if (adapter == null || !adapter.isEnabled()) {
                       cuffie.clear();
-                      disegna("Il Bluetooth non è attivo.");
+                      disegna();
+                      mostra("Bluetooth spento", "Attivalo dalle impostazioni della Fire TV, poi premi Riprova.", false);
                       return;
                   }
                   cuffie = trovaCuffie();
                   if (cuffie.isEmpty()) {
-                      disegna("Nessuna cuffia abbinata.\nAbbinala prima dalle impostazioni della Fire TV.");
+                      disegna();
+                      mostra("Nessuna cuffia", "Abbinala prima dalle impostazioni della Fire TV, poi premi Riprova.", false);
                       return;
                   }
-                  disegna("Un momento...");
+                  disegna();
+                  mostra("Un momento…", "", false);
                   boolean ok = adapter.getProfileProxy(this, new BluetoothProfile.ServiceListener() {
                       @Override public void onServiceConnected(int p, BluetoothProfile proxy) {
                           if (!attiva) { adapter.closeProfileProxy(BluetoothProfile.A2DP, proxy); return; }
@@ -138,10 +161,10 @@ jobs:
                       }
                       @Override public void onServiceDisconnected(int p) { a2dp = null; }
                   }, BluetoothProfile.A2DP);
-                  if (!ok) { stato.setText("Audio Bluetooth non disponibile."); return; }
+                  if (!ok) { problema("Audio Bluetooth non disponibile."); return; }
                   handler.postDelayed(new Runnable() {
                       @Override public void run() {
-                          if (a2dp == null) stato.setText("Il servizio audio Bluetooth non risponde.");
+                          if (a2dp == null) problema("Il servizio audio Bluetooth non risponde.");
                       }
                   }, 5000);
               }
@@ -150,7 +173,7 @@ jobs:
                   aggiorna();
                   for (BluetoothDevice d : cuffie) {
                       if (collegata(d)) {
-                          stato.setText(nome(d) + " già collegata.\nPremi OK sul nome per scollegarla.");
+                          mostra("Già collegate", "Premi OK su " + nome(d) + " per scollegare.", true);
                           return;
                       }
                   }
@@ -158,7 +181,7 @@ jobs:
                   for (String mac : preferite())
                       for (BluetoothDevice d : cuffie) if (mac.equals(d.getAddress())) pref.add(d);
                   if (pref.isEmpty()) {
-                      stato.setText("Premi OK su un nome per collegare.\nCon la stella ☆ scegli le preferite.");
+                      mostra("Scegli le cuffie", "Premi OK su un nome per collegare. Con la stella scegli le preferite.", false);
                       return;
                   }
                   // una sola preferita: 3 tentativi; più preferite: due giri nell'ordine scelto
@@ -168,7 +191,7 @@ jobs:
               // ---------------------------------------------------------------- collegamento
 
               private void collega(List<BluetoothDevice> lista, int giri) {
-                  handler.removeCallbacksAndMessages(null);
+                  ferma();
                   List<BluetoothDevice> nuova = new ArrayList<BluetoothDevice>();
                   for (int i = 0; i < giri; i++) nuova.addAll(lista);
                   coda = nuova;
@@ -179,47 +202,66 @@ jobs:
               private void prova() {
                   final BluetoothDevice d = coda.get(passo);
                   controlli = 0;
-                  stato.setText("Collego " + nome(d) + "...\nTentativo " + (passo + 1) + " di " + coda.size());
+                  inCorso = d;
+                  aggiorna();
+                  mostra("Collegamento in corso", nome(d) + ", tentativo " + (passo + 1) + " di " + coda.size(), false);
+                  avanza();
                   // prima di passare ad altre cuffie si interrompe il tentativo precedente
                   if (passo > 0 && !coda.get(passo - 1).equals(d)) comando("disconnect", coda.get(passo - 1));
                   String errore = comando("connect", d);
-                  if (errore != null) { stato.setText(errore); return; }
+                  if (errore != null) { problema(errore); return; }
                   attendi(d);
               }
 
               private void attendi(final BluetoothDevice d) {
                   handler.postDelayed(new Runnable() {
                       @Override public void run() {
-                          if (a2dp == null) { stato.setText("Il servizio audio Bluetooth si è interrotto."); return; }
+                          if (a2dp == null) { problema("Il servizio audio Bluetooth si è interrotto."); return; }
                           if (collegata(d)) { riuscito(d); return; }
-                          if (++controlli < CONTROLLI) { attendi(d); return; }
+                          controlli++;
+                          avanza();
+                          if (controlli < CONTROLLI) { attendi(d); return; }
                           if (++passo < coda.size()) { prova(); return; }
-                          aggiorna();
-                          stato.setText("Collegamento non riuscito.\nLe cuffie sono accese e scollegate dal telefono?");
+                          problema("Controlla che le cuffie siano accese e scollegate dal telefono.");
                       }
                   }, 500);
               }
 
               private void riuscito(BluetoothDevice d) {
+                  inCorso = null;
                   aggiorna();
-                  if (chiusuraAutomatica()) {
-                      stato.setText(nome(d) + " collegata ✓\nMi chiudo da sola: premi un tasto per restare.");
-                      handler.postDelayed(chiudi, 3000);
-                  } else {
-                      stato.setText(nome(d) + " collegata ✓");
-                  }
+                  boolean chiude = chiusuraAutomatica();
+                  mostra("Collegamento riuscito", chiude ? "Mi chiudo tra 3 secondi. Premi un tasto per restare."
+                          : "Premi OK su " + nome(d) + " per scollegare.", true);
+                  barra.setVisibility(View.VISIBLE);
+                  riempi(LARGHEZZA_BARRA, VERDE);
+                  if (chiude) { inChiusura = true; handler.postDelayed(chiudi, 3000); }
+              }
+
+              /** Ferma tentativi e conto alla rovescia in corso. */
+              private void ferma() {
+                  handler.removeCallbacksAndMessages(null);
+                  inChiusura = false;
+                  inCorso = null;
+                  coda = new ArrayList<BluetoothDevice>();
+              }
+
+              private void problema(String testo) {
+                  inCorso = null;
+                  aggiorna();
+                  mostra("Non riuscito", testo, false);
               }
 
               private void scollega(final BluetoothDevice d) {
-                  handler.removeCallbacksAndMessages(null);
+                  ferma();
                   String errore = comando("disconnect", d);
-                  if (errore != null) { stato.setText(errore); return; }
-                  stato.setText("Scollego " + nome(d) + "...");
+                  if (errore != null) { problema(errore); return; }
+                  mostra("Scollego…", nome(d), false);
                   handler.postDelayed(new Runnable() {
                       @Override public void run() {
                           aggiorna();
-                          stato.setText(collegata(d) ? "Non riesco a scollegare " + nome(d) + "."
-                                  : nome(d) + " scollegata: l'audio torna alla TV.");
+                          if (collegata(d)) mostra("Ancora collegate", "Non riesco a scollegare " + nome(d) + ".", true);
+                          else mostra("Scollegate", "L'audio torna alla TV.", false);
                       }
                   }, 2500);
               }
@@ -242,74 +284,203 @@ jobs:
 
               // ---------------------------------------------------------------- schermata
 
-              private void disegna(String testo) {
-                  box.removeAllViews();
-                  nomi.clear();
-                  stelle.clear();
-                  stato = new TextView(this);
-                  stato.setText(testo);
-                  stato.setTextSize(24);
-                  stato.setLines(3);
-                  stato.setGravity(Gravity.CENTER);
-                  box.addView(stato);
+              /** Parte fissa: a sinistra logo e messaggi, a destra l'elenco. */
+              private void costruisci() {
+                  LinearLayout tutto = new LinearLayout(this);
+                  tutto.setOrientation(LinearLayout.HORIZONTAL);
+                  tutto.setBackgroundColor(SFONDO);
+                  tutto.setPadding(dp(65), dp(42), dp(65), dp(27));
 
+                  LinearLayout sinistra = new LinearLayout(this);
+                  sinistra.setOrientation(LinearLayout.VERTICAL);
+                  logo = new ImageView(this);
+                  sinistra.addView(logo, misure(60, 56, 0));
+                  titolo = testo(34, CHIARO, true);
+                  LinearLayout.LayoutParams mt = misure(-1, -2, 0);
+                  mt.topMargin = dp(75);
+                  sinistra.addView(titolo, mt);
+                  sotto = testo(16, GRIGIO, false);
+                  LinearLayout.LayoutParams ms = misure(-1, -2, 0);
+                  ms.topMargin = dp(14);
+                  sinistra.addView(sotto, ms);
+                  barra = new LinearLayout(this);
+                  barra.setBackground(forma(BINARIO, 2));
+                  avanzamento = new View(this);
+                  barra.addView(avanzamento, misure(0, 4, 0));
+                  LinearLayout.LayoutParams mb = misure(LARGHEZZA_BARRA, 4, 0);
+                  mb.topMargin = dp(22);
+                  sinistra.addView(barra, mb);
+                  tutto.addView(sinistra, misure(320, -1, 0));
+
+                  elenco = new LinearLayout(this);
+                  elenco.setOrientation(LinearLayout.VERTICAL);
+                  ScrollView scorri = new ScrollView(this);
+                  scorri.setVerticalScrollBarEnabled(false);
+                  scorri.setFocusable(false);
+                  scorri.addView(elenco);
+                  LinearLayout.LayoutParams me = misure(0, -1, 1);
+                  me.leftMargin = dp(55);
+                  me.topMargin = dp(32);
+                  tutto.addView(scorri, me);
+                  setContentView(tutto);
+                  mostra("Un momento…", "", false);
+              }
+
+              /** Messaggio a sinistra. Il logo è verde solo quando le cuffie sono collegate. */
+              private void mostra(String grande, String piccolo, boolean collegate) {
+                  titolo.setText(grande);
+                  sotto.setText(piccolo);
+                  logo.setImageResource(getResources().getIdentifier(
+                          collegate ? "logo_verde" : "logo_arancio", "drawable", getPackageName()));
+                  barra.setVisibility(View.INVISIBLE);
+              }
+
+              private void avanza() {
+                  barra.setVisibility(View.VISIBLE);
+                  int fatto = passo * CONTROLLI + controlli, totale = coda.size() * CONTROLLI;
+                  riempi(Math.max(8, LARGHEZZA_BARRA * fatto / totale), ARANCIO);
+              }
+
+              private void riempi(int larghezza, int colore) {
+                  avanzamento.setBackground(forma(colore, 2));
+                  avanzamento.setLayoutParams(misure(larghezza, 4, 0));
+              }
+
+              private void disegna() {
+                  elenco.removeAllViews();
+                  righe.clear();
                   for (final BluetoothDevice d : cuffie) {
-                      LinearLayout riga = new LinearLayout(this);
-                      riga.setOrientation(LinearLayout.HORIZONTAL);
-                      Button nome = pulsante("", new View.OnClickListener() {
+                      final Riga r = new Riga();
+                      r.cuffia = d;
+                      r.scheda = new LinearLayout(this);
+                      r.scheda.setGravity(Gravity.CENTER_VERTICAL);
+                      r.scheda.setPadding(dp(18), 0, dp(18), 0);
+                      r.punto = new View(this);
+                      r.scheda.addView(r.punto, misure(10, 10, 0));
+                      LinearLayout testi = new LinearLayout(this);
+                      testi.setOrientation(LinearLayout.VERTICAL);
+                      r.nome = testo(20, CHIARO, true);
+                      r.nome.setText(nome(d));
+                      r.nome.setMaxLines(1);
+                      r.nome.setEllipsize(TextUtils.TruncateAt.END);
+                      r.stato = testo(14, GRIGIO, false);
+                      testi.addView(r.nome, misure(-1, -2, 0));
+                      testi.addView(r.stato, misure(-1, -2, 0));
+                      LinearLayout.LayoutParams mt = misure(0, -2, 1);
+                      mt.leftMargin = dp(15);
+                      r.scheda.addView(testi, mt);
+                      r.aiuto = testo(13, GRIGIO_SCURO, false);
+                      r.aiuto.setText("OK scollega");
+                      r.scheda.addView(r.aiuto, misure(-2, -2, 0));
+                      r.stella = testo(20, ARANCIO, true);
+                      r.stella.setGravity(Gravity.CENTER);
+                      attivabile(r.scheda, new View.OnClickListener() {
                           @Override public void onClick(View v) {
                               if (a2dp == null) { avvia(); return; }
                               if (collegata(d)) scollega(d);
                               else collega(Arrays.asList(d), 3);
                           }
                       });
-                      nome.setMinWidth(700);
-                      Button stella = pulsante("", new View.OnClickListener() {
+                      attivabile(r.stella, new View.OnClickListener() {
                           @Override public void onClick(View v) { cambiaPreferita(d); }
                       });
-                      riga.addView(nome);
-                      riga.addView(stella);
-                      box.addView(riga);
-                      nomi.add(nome);
-                      stelle.add(stella);
+                      LinearLayout riga = new LinearLayout(this);
+                      riga.addView(r.scheda, misure(0, 74, 1));
+                      LinearLayout.LayoutParams ms = misure(74, 74, 0);
+                      ms.leftMargin = dp(9);
+                      riga.addView(r.stella, ms);
+                      LinearLayout.LayoutParams mr = misure(-1, -2, 0);
+                      mr.bottomMargin = dp(11);
+                      elenco.addView(riga, mr);
+                      righe.add(r);
                   }
+
+                  LinearLayout fondo = new LinearLayout(this);
                   if (!cuffie.isEmpty()) {
-                      final Button auto = pulsante(testoChiusura(), null);
-                      auto.setOnClickListener(new View.OnClickListener() {
+                      final TextView auto = opzione(testoChiusura());
+                      attivabile(auto, new View.OnClickListener() {
                           @Override public void onClick(View v) {
                               prefs().edit().putString("chiudi", chiusuraAutomatica() ? "no" : "si").apply();
                               auto.setText(testoChiusura());
                           }
                       });
-                      box.addView(auto);
+                      LinearLayout.LayoutParams ma = misure(0, 46, 1);
+                      ma.rightMargin = dp(9);
+                      fondo.addView(auto, ma);
                   }
-                  Button riprova = pulsante("Riprova", new View.OnClickListener() {
+                  TextView riprova = opzione("Riprova");
+                  attivabile(riprova, new View.OnClickListener() {
                       @Override public void onClick(View v) { avvia(); }
                   });
-                  box.addView(riprova);
+                  fondo.addView(riprova, misure(-2, 46, 0));
+                  LinearLayout.LayoutParams mf = misure(-1, -2, 0);
+                  mf.topMargin = dp(17);
+                  elenco.addView(fondo, mf);
                   aggiorna();
-                  if (nomi.isEmpty()) riprova.requestFocus(); else nomi.get(0).requestFocus();
+                  if (righe.isEmpty()) riprova.requestFocus(); else righe.get(0).scheda.requestFocus();
               }
 
-              /** Aggiorna solo i testi, così la selezione del telecomando non si sposta. */
+              /** Aggiorna testi e colori senza ricreare le schede, così la selezione non si sposta. */
               private void aggiorna() {
                   List<String> pref = preferite();
-                  for (int i = 0; i < nomi.size(); i++) {
-                      BluetoothDevice d = cuffie.get(i);
-                      nomi.get(i).setText(nome(d) + (collegata(d) ? "  •  collegata" : ""));
-                      int pos = pref.indexOf(d.getAddress());
-                      stelle.get(i).setText(pos < 0 ? "☆" : pref.size() == 1 ? "★" : "★ " + (pos + 1));
+                  for (Riga r : righe) {
+                      boolean ok = collegata(r.cuffia), prova = r.cuffia.equals(inCorso), sel = r.scheda.isFocused();
+                      r.stato.setText(ok ? "Collegate" : prova ? "Collegamento in corso" : "Non collegate");
+                      r.nome.setTextColor(sel ? SCURO : CHIARO);
+                      r.stato.setTextColor(sel ? GRIGIO_SCURO : GRIGIO);
+                      r.punto.setBackground(forma(ok ? VERDE : prova ? ARANCIO : SPENTO, 5));
+                      r.aiuto.setVisibility(ok && sel ? View.VISIBLE : View.GONE);
+                      int pos = pref.indexOf(r.cuffia.getAddress());
+                      r.stella.setText(pos < 0 ? "☆" : pref.size() == 1 ? "★" : "★ " + (pos + 1));
+                      boolean selStella = r.stella.isFocused();
+                      r.stella.setTextColor(pos < 0 ? (selStella ? GRIGIO_SCURO : GRIGIO) : (selStella ? ARANCIO_SCURO : ARANCIO));
                   }
               }
 
-              private Button pulsante(String testo, View.OnClickListener azione) {
-                  Button p = new Button(this);
-                  p.setText(testo);
-                  p.setTextSize(20);
-                  p.setAllCaps(false);
-                  p.setOnClickListener(azione);
-                  return p;
+              private TextView opzione(String testo) {
+                  TextView t = testo(14, CHIARO, false);
+                  t.setText(testo);
+                  t.setGravity(Gravity.CENTER_VERTICAL);
+                  t.setPadding(dp(17), 0, dp(17), 0);
+                  return t;
               }
+
+              /** Rende un elemento selezionabile col telecomando: chiaro quando è selezionato. */
+              private void attivabile(View v, View.OnClickListener azione) {
+                  v.setFocusable(true);
+                  v.setClickable(true);
+                  v.setOnClickListener(azione);
+                  v.setBackground(forma(SCHEDA, 12));
+                  v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                      @Override public void onFocusChange(View x, boolean sel) {
+                          x.setBackground(forma(sel ? CHIARO : SCHEDA, 12));
+                          if (x instanceof TextView) ((TextView) x).setTextColor(sel ? SCURO : CHIARO);
+                          aggiorna();
+                      }
+                  });
+              }
+
+              private TextView testo(int grandezza, int colore, boolean grassetto) {
+                  TextView t = new TextView(this);
+                  t.setTextSize(grandezza);
+                  t.setTextColor(colore);
+                  if (grassetto) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  return t;
+              }
+
+              private GradientDrawable forma(int colore, int raggio) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(colore);
+                  g.setCornerRadius(dp(raggio));
+                  return g;
+              }
+
+              /** Misure in dp; -1 = tutto lo spazio, -2 = quanto basta. */
+              private LinearLayout.LayoutParams misure(int l, int a, float peso) {
+                  return new LinearLayout.LayoutParams(l < 0 ? l : dp(l), a < 0 ? a : dp(a), peso);
+              }
+
+              private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
               // ---------------------------------------------------------------- dati salvati
 
@@ -333,7 +504,7 @@ jobs:
               private boolean chiusuraAutomatica() { return "si".equals(prefs().getString("chiudi", "si")); }
 
               private String testoChiusura() {
-                  return "Chiudi dopo il collegamento: " + (chiusuraAutomatica() ? "sì" : "no");
+                  return "Chiudi dopo il collegamento: " + (chiusuraAutomatica() ? "Sì" : "No");
               }
 
               private List<BluetoothDevice> trovaCuffie() {
@@ -357,37 +528,173 @@ jobs:
               }
           }
           FINE_FILE
+          base64 -d > res/drawable-nodpi/icona.png <<'FINE_FILE'
+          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
+          FINE_FILE
           base64 -d > res/drawable-nodpi/banner.png <<'FINE_FILE'
-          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
-          9OjuZWi1U+vTnltJv/tyXp8yQ1ZkHDD/3V5J3C4r7Sm9fuouac58kFyc571nvAUWNnDlr6GpCl7Np2V+J3rsZlVyP0r01uEmCxXa
-          Ow4WmO/CJR81Z35LwIgg2Z+s+0a914pTlJL6ZIWl9p+usw8oXwolF1XHWNpTAfnnDaMIAEh5PSqXhw2018zXHot6MH2x+eZSnNPz
-          JOHUnwFYLM/abFYY6L9zEZMFASgABaAAFIACUAAKQAEoAAWgABSAAlAACkABKAAFoAAcjMd/pjpe5W2EVEQAAAAASUVORK5CYII=
+          iVBORw0KGgoAAAANSUhEUgAAAoAAAAFoCAMAAADw7LpjAAAAYFBMVEX08er08enz8erw7ebo5d/h39jc2dTPzcnEwr68urf/tFT/tFO1tLH5r1K0r6qpqKak
+          nZO2hkqUlJOGhYZ4eXpsaWVhX11aUklLTVFBQ0g8PkM1NTgoKS4eICYYGiIUFx86DlkYAAAQEUlEQVR42u2diZaiOBRAcUQQN5RNZP3/vxyrurtKNAQCYVHu
+          PXPOnOmqqdLm+pL38pIYJcCEGPwVAAICAgIgICAgAAICAgIgICAgAAICAgIgICAgAAICAgIgICAgAAICAgIgICAgAAICAgIgICAgAAICAgIgICAgAAICAgIg
+          ICAgICAAAgICAiAgICAAAgICAiAgICAAAgICAiAgICAAAgICAiAgICAAAgICAiAgICAAAgICAiAgICAAAgICAiAgICAAAgICAiAgICAgIAACAgICICAgIAAC
+          AgICICAgIAACAgICICAgIAACAgICICAgIAACAgICICAgIAACAgICfJyASeT7nue6p4NzcN2z5/lhnPEkEXAE9ULftQ0hG8cLYh4nAg5FcQtOG6OB9daPiIUI
+          qD/y+c7aaIvtRTxWBNRH6tuGIuY5Lni0CKjDvkDZvr9zQo8ZIQL2JT4YPbCCnOeLgN3TjnBr9MT0SUkQsBt5YBkaWJ9TnjECqke/YGNoYuUSBRFQkcg2NGL6
+          zAURUIHEMTRjhTxoBGxJ5q0N/WxvPGoEbDX5M41hYCqIgM2ktjEYJit0CNiUfJjGkJxJRhBQNvx6xsDYFAURcJLhl2EYAScefn+GYdpkEFBEYIzElmwYAV9R
+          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
+          FINE_FILE
+          base64 -d > res/drawable-nodpi/logo_arancio.png <<'FINE_FILE'
+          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
+          FINE_FILE
+          base64 -d > res/drawable-nodpi/logo_verde.png <<'FINE_FILE'
+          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
           FINE_FILE
 
       - name: Compila e firma
+        env:
+          FIRMA: ${{ secrets.FIRMA }}
         run: |
           set -euo pipefail
+          if [ -z "${FIRMA:-}" ]; then
+            echo "::error::Manca il segreto FIRMA: Settings > Secrets and variables > Actions > New repository secret"
+            exit 1
+          fi
+          FIRMA=$(printf '%s' "$FIRMA" | tr -d '[:space:]')
+          export CHIAVE_PW="${FIRMA%%:*}"
+          echo "::add-mask::$CHIAVE_PW"
+          printf '%s' "${FIRMA#*:}" | base64 -d > chiave.jks
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | grep -v rc | sort -V | tail -1)
           JAR="$ANDROID_HOME/platforms/android-34/android.jar"
           [ -f "$JAR" ] || JAR=$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
@@ -398,9 +705,9 @@ jobs:
           find classes -name '*.class' -print0 | xargs -0 "$BT/d8" --release --min-api 22 --lib "$JAR" --output dex
           zip -j base.apk dex/classes.dex
           "$BT/zipalign" -f 4 base.apk allineato.apk
-          keytool -genkeypair -keystore chiave.jks -storepass android -keypass android -alias cuffie -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Cuffie"
-          "$BT/apksigner" sign --ks chiave.jks --ks-pass pass:android --out cuffie.apk allineato.apk
+          "$BT/apksigner" sign --ks chiave.jks --ks-pass env:CHIAVE_PW --out cuffie.apk allineato.apk
           "$BT/apksigner" verify --verbose --min-sdk-version 22 cuffie.apk
+          rm -f chiave.jks
 
       - name: Pubblica
         env:
