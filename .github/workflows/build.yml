@@ -1,0 +1,411 @@
+name: Crea APK Cuffie
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Scrive i sorgenti
+        run: |
+          set -euo pipefail
+          mkdir -p res/drawable-nodpi src classes dex
+          cat > AndroidManifest.xml <<'FINE_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="it.casa.cuffie">
+            <uses-permission android:name="android.permission.BLUETOOTH"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
+            <uses-feature android:name="android.software.leanback" android:required="false"/>
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+            <application android:label="Cuffie" android:icon="@drawable/banner" android:banner="@drawable/banner"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="keyboard|keyboardHidden|navigation">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          FINE_FILE
+          cat > src/MainActivity.java <<'FINE_FILE'
+          package it.casa.cuffie;
+
+          import android.app.Activity;
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothClass;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothProfile;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import java.lang.reflect.InvocationTargetException;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+          import java.util.Set;
+
+          /** Elenco delle cuffie abbinate: le preferite (stella) vengono collegate da sole all'avvio. */
+          public class MainActivity extends Activity {
+              static final int CONTROLLI = 16; // 16 x 500 ms = 8 secondi per tentativo
+
+              private final Handler handler = new Handler();
+              private LinearLayout box;
+              private TextView stato;
+              private BluetoothAdapter adapter;
+              private BluetoothProfile a2dp;
+              private boolean attiva;
+
+              private List<BluetoothDevice> cuffie = new ArrayList<BluetoothDevice>();
+              private final List<Button> nomi = new ArrayList<Button>();
+              private final List<Button> stelle = new ArrayList<Button>();
+
+              private List<BluetoothDevice> coda = new ArrayList<BluetoothDevice>();
+              private int passo, controlli;
+
+              private final Runnable chiudi = new Runnable() {
+                  @Override public void run() { finish(); }
+              };
+
+              // ---------------------------------------------------------------- ciclo di vita
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER_HORIZONTAL);
+                  box.setPadding(80, 60, 80, 60);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+                  adapter = BluetoothAdapter.getDefaultAdapter();
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  attiva = true;
+                  avvia();
+              }
+
+              @Override protected void onPause() {
+                  attiva = false;
+                  handler.removeCallbacksAndMessages(null);
+                  chiudiProfilo();
+                  super.onPause();
+              }
+
+              /** Un tasto qualsiasi annulla la chiusura automatica. */
+              @Override public boolean dispatchKeyEvent(KeyEvent e) {
+                  if (e.getAction() == KeyEvent.ACTION_DOWN) handler.removeCallbacks(chiudi);
+                  return super.dispatchKeyEvent(e);
+              }
+
+              // ---------------------------------------------------------------- avvio
+
+              private void avvia() {
+                  handler.removeCallbacksAndMessages(null);
+                  chiudiProfilo();
+                  coda.clear();
+                  if (adapter == null || !adapter.isEnabled()) {
+                      cuffie.clear();
+                      disegna("Il Bluetooth non è attivo.");
+                      return;
+                  }
+                  cuffie = trovaCuffie();
+                  if (cuffie.isEmpty()) {
+                      disegna("Nessuna cuffia abbinata.\nAbbinala prima dalle impostazioni della Fire TV.");
+                      return;
+                  }
+                  disegna("Un momento...");
+                  boolean ok = adapter.getProfileProxy(this, new BluetoothProfile.ServiceListener() {
+                      @Override public void onServiceConnected(int p, BluetoothProfile proxy) {
+                          if (!attiva) { adapter.closeProfileProxy(BluetoothProfile.A2DP, proxy); return; }
+                          handler.removeCallbacksAndMessages(null);
+                          a2dp = proxy;
+                          pronto();
+                      }
+                      @Override public void onServiceDisconnected(int p) { a2dp = null; }
+                  }, BluetoothProfile.A2DP);
+                  if (!ok) { stato.setText("Audio Bluetooth non disponibile."); return; }
+                  handler.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (a2dp == null) stato.setText("Il servizio audio Bluetooth non risponde.");
+                      }
+                  }, 5000);
+              }
+
+              private void pronto() {
+                  aggiorna();
+                  for (BluetoothDevice d : cuffie) {
+                      if (collegata(d)) {
+                          stato.setText(nome(d) + " già collegata.\nPremi OK sul nome per scollegarla.");
+                          return;
+                      }
+                  }
+                  List<BluetoothDevice> pref = new ArrayList<BluetoothDevice>();
+                  for (String mac : preferite())
+                      for (BluetoothDevice d : cuffie) if (mac.equals(d.getAddress())) pref.add(d);
+                  if (pref.isEmpty()) {
+                      stato.setText("Premi OK su un nome per collegare.\nCon la stella ☆ scegli le preferite.");
+                      return;
+                  }
+                  // una sola preferita: 3 tentativi; più preferite: due giri nell'ordine scelto
+                  collega(pref, pref.size() == 1 ? 3 : 2);
+              }
+
+              // ---------------------------------------------------------------- collegamento
+
+              private void collega(List<BluetoothDevice> lista, int giri) {
+                  handler.removeCallbacksAndMessages(null);
+                  List<BluetoothDevice> nuova = new ArrayList<BluetoothDevice>();
+                  for (int i = 0; i < giri; i++) nuova.addAll(lista);
+                  coda = nuova;
+                  passo = 0;
+                  prova();
+              }
+
+              private void prova() {
+                  final BluetoothDevice d = coda.get(passo);
+                  controlli = 0;
+                  stato.setText("Collego " + nome(d) + "...\nTentativo " + (passo + 1) + " di " + coda.size());
+                  // prima di passare ad altre cuffie si interrompe il tentativo precedente
+                  if (passo > 0 && !coda.get(passo - 1).equals(d)) comando("disconnect", coda.get(passo - 1));
+                  String errore = comando("connect", d);
+                  if (errore != null) { stato.setText(errore); return; }
+                  attendi(d);
+              }
+
+              private void attendi(final BluetoothDevice d) {
+                  handler.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (a2dp == null) { stato.setText("Il servizio audio Bluetooth si è interrotto."); return; }
+                          if (collegata(d)) { riuscito(d); return; }
+                          if (++controlli < CONTROLLI) { attendi(d); return; }
+                          if (++passo < coda.size()) { prova(); return; }
+                          aggiorna();
+                          stato.setText("Collegamento non riuscito.\nLe cuffie sono accese e scollegate dal telefono?");
+                      }
+                  }, 500);
+              }
+
+              private void riuscito(BluetoothDevice d) {
+                  aggiorna();
+                  if (chiusuraAutomatica()) {
+                      stato.setText(nome(d) + " collegata ✓\nMi chiudo da sola: premi un tasto per restare.");
+                      handler.postDelayed(chiudi, 3000);
+                  } else {
+                      stato.setText(nome(d) + " collegata ✓");
+                  }
+              }
+
+              private void scollega(final BluetoothDevice d) {
+                  handler.removeCallbacksAndMessages(null);
+                  String errore = comando("disconnect", d);
+                  if (errore != null) { stato.setText(errore); return; }
+                  stato.setText("Scollego " + nome(d) + "...");
+                  handler.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          aggiorna();
+                          stato.setText(collegata(d) ? "Non riesco a scollegare " + nome(d) + "."
+                                  : nome(d) + " scollegata: l'audio torna alla TV.");
+                      }
+                  }, 2500);
+              }
+
+              /** connect() e disconnect() esistono in Android ma non sono pubblici: si chiamano per riflessione. */
+              private String comando(String metodo, BluetoothDevice d) {
+                  try {
+                      a2dp.getClass().getMethod(metodo, BluetoothDevice.class).invoke(a2dp, d);
+                      return null;
+                  } catch (InvocationTargetException e) {
+                      return "Fire OS ha rifiutato il comando.\n" + e.getCause();
+                  } catch (Exception e) {
+                      return "Comando non disponibile.\n" + e;
+                  }
+              }
+
+              private boolean collegata(BluetoothDevice d) {
+                  return a2dp != null && a2dp.getConnectionState(d) == BluetoothProfile.STATE_CONNECTED;
+              }
+
+              // ---------------------------------------------------------------- schermata
+
+              private void disegna(String testo) {
+                  box.removeAllViews();
+                  nomi.clear();
+                  stelle.clear();
+                  stato = new TextView(this);
+                  stato.setText(testo);
+                  stato.setTextSize(24);
+                  stato.setLines(3);
+                  stato.setGravity(Gravity.CENTER);
+                  box.addView(stato);
+
+                  for (final BluetoothDevice d : cuffie) {
+                      LinearLayout riga = new LinearLayout(this);
+                      riga.setOrientation(LinearLayout.HORIZONTAL);
+                      Button nome = pulsante("", new View.OnClickListener() {
+                          @Override public void onClick(View v) {
+                              if (a2dp == null) { avvia(); return; }
+                              if (collegata(d)) scollega(d);
+                              else collega(Arrays.asList(d), 3);
+                          }
+                      });
+                      nome.setMinWidth(700);
+                      Button stella = pulsante("", new View.OnClickListener() {
+                          @Override public void onClick(View v) { cambiaPreferita(d); }
+                      });
+                      riga.addView(nome);
+                      riga.addView(stella);
+                      box.addView(riga);
+                      nomi.add(nome);
+                      stelle.add(stella);
+                  }
+                  if (!cuffie.isEmpty()) {
+                      final Button auto = pulsante(testoChiusura(), null);
+                      auto.setOnClickListener(new View.OnClickListener() {
+                          @Override public void onClick(View v) {
+                              prefs().edit().putString("chiudi", chiusuraAutomatica() ? "no" : "si").apply();
+                              auto.setText(testoChiusura());
+                          }
+                      });
+                      box.addView(auto);
+                  }
+                  Button riprova = pulsante("Riprova", new View.OnClickListener() {
+                      @Override public void onClick(View v) { avvia(); }
+                  });
+                  box.addView(riprova);
+                  aggiorna();
+                  if (nomi.isEmpty()) riprova.requestFocus(); else nomi.get(0).requestFocus();
+              }
+
+              /** Aggiorna solo i testi, così la selezione del telecomando non si sposta. */
+              private void aggiorna() {
+                  List<String> pref = preferite();
+                  for (int i = 0; i < nomi.size(); i++) {
+                      BluetoothDevice d = cuffie.get(i);
+                      nomi.get(i).setText(nome(d) + (collegata(d) ? "  •  collegata" : ""));
+                      int pos = pref.indexOf(d.getAddress());
+                      stelle.get(i).setText(pos < 0 ? "☆" : pref.size() == 1 ? "★" : "★ " + (pos + 1));
+                  }
+              }
+
+              private Button pulsante(String testo, View.OnClickListener azione) {
+                  Button p = new Button(this);
+                  p.setText(testo);
+                  p.setTextSize(20);
+                  p.setAllCaps(false);
+                  p.setOnClickListener(azione);
+                  return p;
+              }
+
+              // ---------------------------------------------------------------- dati salvati
+
+              private SharedPreferences prefs() { return getSharedPreferences("cuffie", MODE_PRIVATE); }
+
+              /** Indirizzi delle preferite, nell'ordine in cui sono state scelte. */
+              private List<String> preferite() {
+                  String s = prefs().getString("preferite", "");
+                  return s.isEmpty() ? new ArrayList<String>() : new ArrayList<String>(Arrays.asList(s.split(",")));
+              }
+
+              private void cambiaPreferita(BluetoothDevice d) {
+                  List<String> pref = preferite();
+                  if (!pref.remove(d.getAddress())) pref.add(d.getAddress());
+                  StringBuilder s = new StringBuilder();
+                  for (String m : pref) s.append(s.length() == 0 ? "" : ",").append(m);
+                  prefs().edit().putString("preferite", s.toString()).apply();
+                  aggiorna();
+              }
+
+              private boolean chiusuraAutomatica() { return "si".equals(prefs().getString("chiudi", "si")); }
+
+              private String testoChiusura() {
+                  return "Chiudi dopo il collegamento: " + (chiusuraAutomatica() ? "sì" : "no");
+              }
+
+              private List<BluetoothDevice> trovaCuffie() {
+                  List<BluetoothDevice> audio = new ArrayList<BluetoothDevice>(), tutti = new ArrayList<BluetoothDevice>();
+                  Set<BluetoothDevice> abbinati = adapter.getBondedDevices();
+                  if (abbinati != null) tutti.addAll(abbinati);
+                  for (BluetoothDevice d : tutti) {
+                      BluetoothClass c = d.getBluetoothClass();
+                      if (c != null && c.getMajorDeviceClass() == BluetoothClass.Device.Major.AUDIO_VIDEO) audio.add(d);
+                  }
+                  return audio.isEmpty() ? tutti : audio;
+              }
+
+              private static String nome(BluetoothDevice d) {
+                  return d.getName() == null ? d.getAddress() : d.getName();
+              }
+
+              private void chiudiProfilo() {
+                  if (a2dp != null) adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dp);
+                  a2dp = null;
+              }
+          }
+          FINE_FILE
+          base64 -d > res/drawable-nodpi/banner.png <<'FINE_FILE'
+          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
+          FINE_FILE
+
+      - name: Compila e firma
+        run: |
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | grep -v rc | sort -V | tail -1)
+          JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          [ -f "$JAR" ] || JAR=$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
+          echo "Strumenti: $BT - $JAR"
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -o base.apk -I "$JAR" --manifest AndroidManifest.xml --min-sdk-version 22 --target-sdk-version 25 --version-code "$GITHUB_RUN_NUMBER" --version-name "1.$GITHUB_RUN_NUMBER" res.zip
+          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" -d classes src/MainActivity.java
+          find classes -name '*.class' -print0 | xargs -0 "$BT/d8" --release --min-api 22 --lib "$JAR" --output dex
+          zip -j base.apk dex/classes.dex
+          "$BT/zipalign" -f 4 base.apk allineato.apk
+          keytool -genkeypair -keystore chiave.jks -storepass android -keypass android -alias cuffie -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Cuffie"
+          "$BT/apksigner" sign --ks chiave.jks --ks-pass pass:android --out cuffie.apk allineato.apk
+          "$BT/apksigner" verify --verbose --min-sdk-version 22 cuffie.apk
+
+      - name: Pubblica
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete app --yes --cleanup-tag || true
+          gh release create app cuffie.apk --target "$GITHUB_SHA" --title "Cuffie" --notes "APK per Fire TV" --latest
